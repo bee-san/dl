@@ -21,6 +21,7 @@ dl — resilient downloader with a TUI. Resumes partial files and retries on net
   dl [URL...]                open the TUI, adding any URLs given
   dl -d DIR [URL...]         download into DIR (default ~/Downloads)
   dl -i FILE                 add every URL listed in FILE (one per line)
+  dl -l LIMIT                cap total speed, e.g. 5M or 500K (0 = no cap); remembered
 
 Unfinished downloads are remembered: quit with q and run dl again to pick them up.";
 
@@ -46,7 +47,67 @@ struct Retry {
 enum Mode {
     Normal,
     Adding(String),
+    Limit(String),
     ConfirmRemove(String),
+    Help,
+}
+
+/// Every key, for the ? screen.
+const KEYS: &[(&str, &str)] = &[
+    ("a", "add URLs (paste several at once)"),
+    ("p / space", "pause or resume the selected download"),
+    ("P", "pause or resume everything"),
+    ("l", "set a max total download speed"),
+    ("r", "retry a failed download now"),
+    ("x / Del", "remove the selected download"),
+    ("c", "clear finished downloads from the list"),
+    ("j k / ↑ ↓", "move up and down"),
+    ("g G / Home End", "jump to top or bottom"),
+    ("?", "show or hide this help"),
+    ("q / Esc", "quit (unfinished downloads resume next time)"),
+    ("", ""),
+    ("paste", "pasting a URL anywhere adds it"),
+    ("Ctrl-U", "clear a text prompt"),
+];
+
+enum Edit {
+    Submit,
+    Cancel,
+    Continue,
+}
+
+/// Shared line editing for the text prompts.
+fn edit_line(buf: &mut String, code: KeyCode, mods: KeyModifiers) -> Edit {
+    match code {
+        KeyCode::Enter => return Edit::Submit,
+        KeyCode::Esc => return Edit::Cancel,
+        KeyCode::Backspace => {
+            buf.pop();
+        }
+        KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => buf.clear(),
+        KeyCode::Char(c) => buf.push(c),
+        _ => {}
+    }
+    Edit::Continue
+}
+
+/// Parses a speed like "5M", "500k", "1.5 MiB/s" or "2048" into bytes per second.
+/// "0", "off", "none" and "" mean no limit.
+fn parse_speed(text: &str) -> Option<u64> {
+    let t = text.trim().to_ascii_lowercase().replace(' ', "");
+    let t = t.trim_end_matches("/s").trim_end_matches("ps");
+    if matches!(t, "" | "0" | "off" | "none" | "no" | "unlimited") {
+        return Some(0);
+    }
+    let t = t.trim_end_matches("ib").trim_end_matches('b');
+    let (num, mult) = match t.chars().last()? {
+        'k' => (&t[..t.len() - 1], 1024.0),
+        'm' => (&t[..t.len() - 1], 1024.0 * 1024.0),
+        'g' => (&t[..t.len() - 1], 1024.0 * 1024.0 * 1024.0),
+        _ => (t, 1.0),
+    };
+    let n: f64 = num.parse().ok()?;
+    (n >= 0.0 && n.is_finite()).then_some((n * mult) as u64)
 }
 
 struct App {
@@ -58,12 +119,16 @@ struct App {
     message: Option<(String, Instant)>,
     retries: HashMap<String, Retry>,
     dir: PathBuf,
+    /// Overall speed cap in bytes/s; 0 = none.
+    limit: u64,
+    limit_file: PathBuf,
 }
 
 fn main() -> Result<()> {
     let home = PathBuf::from(std::env::var("HOME")?);
     let mut dir = home.join("Downloads");
     let mut urls = Vec::new();
+    let mut limit_arg = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -78,6 +143,13 @@ fn main() -> Result<()> {
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("-i needs a file"))?;
                 urls.extend(split_urls(&std::fs::read_to_string(file)?));
+            }
+            "-l" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("-l needs a speed, e.g. 5M"))?;
+                limit_arg =
+                    Some(parse_speed(&v).ok_or_else(|| anyhow::anyhow!("can't read speed {v:?}"))?);
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -101,6 +173,10 @@ fn main() -> Result<()> {
         bail!("dl is already running in another terminal — add URLs there (press a).");
     }
     let aria = Aria2::spawn(&dir, &state.join("session"))?;
+    let limit_file = state.join("limit");
+    let saved = std::fs::read_to_string(&limit_file)
+        .ok()
+        .and_then(|s| s.trim().parse().ok());
 
     let mut app = App {
         aria,
@@ -111,7 +187,12 @@ fn main() -> Result<()> {
         message: None,
         retries: HashMap::new(),
         dir,
+        limit: 0,
+        limit_file,
     };
+    if let Some(l) = limit_arg.or(saved) {
+        app.set_limit(l);
+    }
     app.refresh()?;
     app.add_urls(&urls);
 
@@ -183,6 +264,21 @@ impl App {
 
     fn say(&mut self, msg: impl Into<String>) {
         self.message = Some((msg.into(), Instant::now()));
+    }
+
+    fn set_limit(&mut self, bytes: u64) {
+        match self.aria.set_limit(bytes) {
+            Ok(()) => {
+                self.limit = bytes;
+                let _ = std::fs::write(&self.limit_file, bytes.to_string());
+                self.say(if bytes == 0 {
+                    "speed limit off".to_string()
+                } else {
+                    format!("speed limited to {}/s", human(bytes))
+                });
+            }
+            Err(e) => self.say(format!("could not set limit: {e}")),
+        }
     }
 
     fn selected(&self) -> Option<&Download> {
@@ -324,21 +420,24 @@ impl App {
         }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Adding(mut buf) => {
-                match code {
-                    KeyCode::Enter => self.add_urls(&split_urls(&buf)),
-                    KeyCode::Esc => {}
-                    KeyCode::Backspace => {
-                        buf.pop();
-                        self.mode = Mode::Adding(buf);
-                    }
-                    KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => {
-                        self.mode = Mode::Adding(String::new());
-                    }
-                    KeyCode::Char(c) => {
-                        buf.push(c);
-                        self.mode = Mode::Adding(buf);
-                    }
-                    _ => self.mode = Mode::Adding(buf),
+                match edit_line(&mut buf, code, mods) {
+                    Edit::Submit => self.add_urls(&split_urls(&buf)),
+                    Edit::Cancel => {}
+                    Edit::Continue => self.mode = Mode::Adding(buf),
+                }
+                false
+            }
+            Mode::Limit(mut buf) => {
+                match edit_line(&mut buf, code, mods) {
+                    Edit::Submit => match parse_speed(&buf) {
+                        Some(l) => self.set_limit(l),
+                        None => {
+                            self.say(format!("can't read {buf:?} — try 5M, 500K or 0"));
+                            self.mode = Mode::Limit(buf);
+                        }
+                    },
+                    Edit::Cancel => {}
+                    Edit::Continue => self.mode = Mode::Limit(buf),
                 }
                 false
             }
@@ -352,6 +451,10 @@ impl App {
                     let _ = self.refresh();
                 }
                 false
+            }
+            Mode::Help => {
+                // Any key closes help; q still quits so it never feels stuck.
+                code == KeyCode::Char('q')
             }
             Mode::Normal => self.on_normal_key(code),
         }
@@ -369,6 +472,15 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.table.select(Some(0)),
             KeyCode::End | KeyCode::Char('G') if n > 0 => self.table.select(Some(n - 1)),
             KeyCode::Char('a') | KeyCode::Char('i') => self.mode = Mode::Adding(String::new()),
+            KeyCode::Char('?') | KeyCode::Char('h') | KeyCode::F(1) => self.mode = Mode::Help,
+            KeyCode::Char('l') => {
+                let current = if self.limit == 0 {
+                    String::new()
+                } else {
+                    short_speed(self.limit)
+                };
+                self.mode = Mode::Limit(current);
+            }
             KeyCode::Char('p') | KeyCode::Char(' ') => {
                 if let Some(d) = self.selected().cloned() {
                     let r = match d.status.as_str() {
@@ -438,7 +550,7 @@ impl App {
         let [header, body, input, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(if matches!(self.mode, Mode::Normal) {
+            Constraint::Length(if matches!(self.mode, Mode::Normal | Mode::Help) {
                 0
             } else {
                 3
@@ -467,6 +579,11 @@ impl App {
                 )
                 .into(),
                 format!("{}/s", human(speed)).bold(),
+                if self.limit > 0 {
+                    format!(" (max {}/s)", human(self.limit)).yellow()
+                } else {
+                    "".into()
+                },
                 format!("  → {}", self.dir.display()).dark_gray(),
             ]),
             header,
@@ -530,12 +647,49 @@ impl App {
                     input,
                 );
             }
+            Mode::Limit(buf) => {
+                f.render_widget(
+                    Paragraph::new(format!("{buf}▏")).block(
+                        Block::bordered()
+                            .title(" max total speed — e.g. 5M, 500K · 0 or empty = no limit · Enter sets · Esc cancels ")
+                            .border_style(Style::new().yellow()),
+                    ),
+                    input,
+                );
+            }
             Mode::ConfirmRemove(gid) => {
                 let name = self.downloads.get(gid).map_or("", |d| d.name.as_str());
                 f.render_widget(
                     Paragraph::new(format!("Stop and remove “{name}”?  y / n"))
                         .block(Block::bordered().border_style(Style::new().yellow())),
                     input,
+                );
+            }
+            Mode::Help => {
+                let w = 66.min(f.area().width);
+                let h = (KEYS.len() as u16 + 4).min(f.area().height);
+                let area = ratatui::layout::Rect {
+                    x: f.area().x + (f.area().width - w) / 2,
+                    y: f.area().y + (f.area().height - h) / 2,
+                    width: w,
+                    height: h,
+                };
+                let lines: Vec<Line> = KEYS
+                    .iter()
+                    .map(|(k, v)| {
+                        Line::from(vec![format!(" {k:>15}  ").bold().cyan(), (*v).into()])
+                    })
+                    .collect();
+                f.render_widget(ratatui::widgets::Clear, area);
+                f.render_widget(
+                    Paragraph::new(lines).block(
+                        Block::bordered()
+                            .title(" keys ")
+                            .title_bottom(" any key closes ")
+                            .padding(ratatui::widgets::Padding::vertical(1))
+                            .border_style(Style::new().cyan()),
+                    ),
+                    area,
                 );
             }
             Mode::Normal => {}
@@ -552,10 +706,9 @@ impl App {
                 [
                     ("a", "add"),
                     ("p", "pause"),
-                    ("P", "pause all"),
+                    ("l", "limit"),
+                    ("?", "help"),
                     ("x", "remove"),
-                    ("r", "retry"),
-                    ("c", "clear done"),
                     ("q", "quit"),
                 ]
                 .iter()
@@ -653,6 +806,22 @@ fn bar(frac: f64, known: bool, width: usize, color: Color) -> Line<'static> {
     ])
 }
 
+/// A speed in the form the limit prompt accepts, e.g. "5M" or "1.5M".
+fn short_speed(bytes: u64) -> String {
+    for (unit, size) in [("G", 1u64 << 30), ("M", 1 << 20), ("K", 1 << 10)] {
+        if bytes >= size {
+            let v = bytes as f64 / size as f64;
+            return format!(
+                "{}{unit}",
+                format!("{v:.2}")
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+            );
+        }
+    }
+    bytes.to_string()
+}
+
 fn human(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = bytes as f64;
@@ -673,5 +842,27 @@ fn duration(secs: u64) -> String {
         s if s < 60 => format!("{s}s"),
         s if s < 3600 => format!("{}m{:02}s", s / 60, s % 60),
         s => format!("{}h{:02}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speeds() {
+        assert_eq!(parse_speed("5M"), Some(5 << 20));
+        assert_eq!(parse_speed("500k"), Some(500 << 10));
+        assert_eq!(parse_speed("1.5 MiB/s"), Some(1572864));
+        assert_eq!(parse_speed("2MB"), Some(2 << 20));
+        assert_eq!(parse_speed("1g"), Some(1 << 30));
+        assert_eq!(parse_speed("2048"), Some(2048));
+        assert_eq!(parse_speed(""), Some(0));
+        assert_eq!(parse_speed("off"), Some(0));
+        assert_eq!(parse_speed("fast"), None);
+        assert_eq!(parse_speed("-3M"), None);
+        assert_eq!(short_speed(5 << 20), "5M");
+        assert_eq!(short_speed(1572864), "1.5M");
+        assert_eq!(parse_speed(&short_speed(1572864)), Some(1572864));
     }
 }

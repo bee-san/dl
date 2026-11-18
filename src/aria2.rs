@@ -144,6 +144,12 @@ impl Aria2 {
         Ok(gid.as_str().unwrap_or_default().to_string())
     }
 
+    /// Caps the combined speed of all downloads, in bytes per second. 0 means no cap.
+    pub fn set_limit(&self, bytes_per_sec: u64) -> Result<()> {
+        let opts = json!({"max-overall-download-limit": bytes_per_sec.to_string()});
+        self.call("aria2.changeGlobalOption", vec![opts]).map(drop)
+    }
+
     pub fn pause(&self, gid: &str) -> Result<()> {
         self.call("aria2.pause", vec![json!(gid)]).map(drop)
     }
